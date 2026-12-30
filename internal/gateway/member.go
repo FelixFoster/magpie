@@ -53,6 +53,34 @@ const (
 	responseModelHeader = "X-Magpie-Response-Model" // a request's: asked, member or vendor
 )
 
+// The group id in the body already names the route. Keep the client's
+// spelling separately for replies, since several spellings can name one
+// group and a catalog lookup cannot recover which one the client sent.
+type groupSpellingKey struct{}
+type groupSpelling struct{ asked, canonical string }
+
+func withGroupSpelling(r *http.Request, asked, canonical string) *http.Request {
+	if asked == canonical || !strings.HasPrefix(canonical, provider.GroupPrefix) {
+		return r
+	}
+	asked = strings.TrimSpace(asked)
+	if !strings.HasPrefix(asked, provider.AutoPrefix) && !strings.HasPrefix(asked, provider.GroupPrefix) {
+		return r
+	}
+	return r.WithContext(context.WithValue(r.Context(), groupSpellingKey{}, groupSpelling{asked, canonical}))
+}
+
+// A side request on this context, or a turn moved to a different model
+// by middleware, keeps its own name.
+func groupReplyName(r *http.Request, model string) string {
+	if strings.HasPrefix(model, provider.GroupPrefix) && isAgentTurn(r) {
+		if g, ok := r.Context().Value(groupSpellingKey{}).(groupSpelling); ok && g.canonical == model {
+			return g.asked
+		}
+	}
+	return model
+}
+
 type memberKey struct{}
 
 // noteMember says on the try's reply which provider and model answer it,
