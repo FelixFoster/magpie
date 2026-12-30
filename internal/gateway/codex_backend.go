@@ -117,8 +117,8 @@ func (s *Server) codexBackend(w http.ResponseWriter, r *http.Request) {
 		s.alphaSearchBody(w, r, body)
 		return
 	case r.Method == http.MethodPost && (rest == "/responses" || rest == "/responses/compact"):
-		var model string
-		body, model, err = requestModel(body)
+		var model, spelling string
+		body, model, spelling, err = requestModel(body)
 		if err != nil {
 			writeError(w, provider.Responses, 400, err.Error())
 			return
@@ -130,6 +130,7 @@ func (s *Server) codexBackend(w http.ResponseWriter, r *http.Request) {
 		// and kept for what Codex is told of the model that ran it
 		// (servedOnlyMoved), whatever magpie puts the turn on below
 		r = withCodexAsked(r, model)
+		r = withGroupSpelling(r, spelling, model)
 		// normalize Codex's "fast" word before the configured tier override,
 		// as /v1/responses does (gateway.go)
 		body = fastTier(body)

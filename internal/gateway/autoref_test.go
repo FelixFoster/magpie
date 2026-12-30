@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http/httptest"
 	"slices"
 	"strings"
@@ -46,6 +47,80 @@ func TestFoundGroupServedByBothIDs(t *testing.T) {
 		}
 		if u := lastUsage(t); u.Requested != "group/auto-glm-5-3" {
 			t.Errorf("%s logged as asked for %q", model, u.Requested)
+		}
+	}
+}
+
+// The reply uses the exact group spelling on this request. The route and
+// usage still count the two spellings as one, even across API translations.
+func TestFoundGroupReplySpelling(t *testing.T) {
+	fresh(t)
+	const served = "qwen4-max-202612"
+	for _, id := range []string{"a", "b"} {
+		serveOn(t, id, "k", []string{"qwen4-max", "gpt-6.3-astra"}, servedBy(provider.Chat, served))
+	}
+	for _, g := range []provider.Group{
+		{ID: "picked", Name: "Picked", ListedAs: "MyPick", Members: []string{"b/qwen4-max"}, Routing: provider.Ordered},
+		{ID: "qwen4-max", Name: "Qwen4 Max", Members: []string{"a/qwen4-max", "b/qwen4-max"}, Routing: provider.Ordered},
+	} {
+		if err := provider.SaveGroup(g); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s := New()
+	_, secrets := newCaller(t, "k")
+	for _, api := range []struct{ path, input string }{
+		{"/v1/chat/completions", `"messages":[{"role":"user","content":"hi"}]`},
+		{"/v1/messages", `"max_tokens":100,"messages":[{"role":"user","content":"hi"}]`},
+		{"/v1/responses", `"input":"hi"`},
+	} {
+		for _, stream := range []bool{false, true} {
+			for _, c := range []struct{ model, header, want string }{
+				{"auto/qwen4-max", "", "auto/qwen4-max"},
+				{"auto/gpt-6.3-astra", "asked", "auto/gpt-6.3-astra"},
+				{"auto/Qwen4-Max", "asked", "auto/Qwen4-Max"},
+				{"auto/gpt-6.3-astra:high", "", "auto/gpt-6.3-astra:high"},
+				{"group/MyPick", "", "group/MyPick"},
+				{"group/qwen4-max", "", "group/qwen4-max"},
+				{"group/auto-qwen4-max", "", "group/auto-qwen4-max"},
+				{"auto/qwen4-max", "vendor", served},
+				{"auto/qwen4-max", "member", ""},
+			} {
+				name := fmt.Sprintf("%s/%s/header=%s/stream=%t", strings.TrimPrefix(api.path, "/v1/"), c.model, c.header, stream)
+				t.Run(name, func(t *testing.T) {
+					body := fmt.Sprintf(`{"model":%q,"stream":%t,%s}`, c.model, stream, api.input)
+					req := httptest.NewRequest("POST", api.path, strings.NewReader(body))
+					if c.header != "" {
+						req.Header.Set(responseModelHeader, c.header)
+					} else {
+						req.Header.Set("Authorization", "Bearer "+secrets[0])
+					}
+					rec := httptest.NewRecorder()
+					s.Handler().ServeHTTP(rec, req)
+					names := modelsNamed(rec.Body.String(), stream)
+					if rec.Code != 200 || len(names) == 0 || !strings.Contains(rec.Body.String(), "hi") {
+						t.Fatalf("%d %s", rec.Code, rec.Body)
+					}
+					want := c.want
+					if c.header == "member" {
+						want = rec.Header().Get(modelHeader)
+						if want != "a/qwen4-max" && want != "b/qwen4-max" {
+							t.Fatalf("member %q", want)
+						}
+					}
+					for _, got := range names {
+						if got != want {
+							t.Errorf("reply names %q, want %q", got, want)
+							break
+						}
+					}
+					// The usage log records effort separately from the model id.
+					id, _, _ := strings.Cut(c.model, ":")
+					if u := lastUsage(t); u.Requested != provider.CanonicalRef(id) || u.Served != served {
+						t.Errorf("usage requested %q, served %q", u.Requested, u.Served)
+					}
+				})
+			}
 		}
 	}
 }

@@ -21,7 +21,7 @@ func TestRequestModelChangesOnlyTheModel(t *testing.T) {
 		}
 		rest := `,"stream":true,"messages":[` + strings.Join(msgs, ",") + `],"max_tokens":100}`
 		body := []byte(`{"system":"<rules> a & b","model":"  fake/m1  "` + rest)
-		got, model, err := requestModel(body)
+		got, model, _, err := requestModel(body)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -35,7 +35,7 @@ func TestRequestModelChangesOnlyTheModel(t *testing.T) {
 	}
 	// a model already as magpie knows it leaves the body as it came
 	body := []byte(`{"z":1,"model":"fake/m1","a":"<"}`)
-	if got, _, _ := requestModel(body); &got[0] != &body[0] {
+	if got, _, _, _ := requestModel(body); &got[0] != &body[0] {
 		t.Fatal("an unchanged model copied the body")
 	}
 }
@@ -45,7 +45,7 @@ func TestRequestModelChangesOnlyTheModel(t *testing.T) {
 func TestRequestModelCopiesOnce(t *testing.T) {
 	body := claudeLike()
 	allocs := testing.AllocsPerRun(5, func() {
-		if _, _, err := requestModel(body); err != nil {
+		if _, _, _, err := requestModel(body); err != nil {
 			t.Fatal(err)
 		}
 	})

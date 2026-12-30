@@ -3277,9 +3277,7 @@ func (s *Server) countTokens(w http.ResponseWriter, r *http.Request) {
 	// base64 read as it will be sent (base64_input.go), an image cut short
 	// as the text that goes in its place (broken_image.go)
 	body = brokenImagesOut(provider.Anthropic, heicAsJPEG(provider.Anthropic, stdBase64Body(provider.Anthropic, body)))
-	var err error
-	var model string
-	body, model, err = requestModel(body)
+	body, model, _, err := requestModel(body)
 	if err != nil {
 		writeError(w, provider.Anthropic, 400, err.Error())
 		return
@@ -3579,9 +3577,7 @@ func (s *Server) handle(from provider.Protocol) http.HandlerFunc {
 		// the request as the agent sent it, for a plugin that wants it so
 		// (plugin_as_sent.go), before anything below changes it
 		asSent := keepAsSent(from, body)
-		var err error
-		var model string
-		body, model, err = requestModel(body)
+		body, model, spelling, err := requestModel(body)
 		if err != nil {
 			writeError(w, from, 400, err.Error())
 			return
@@ -3713,6 +3709,7 @@ func (s *Server) handle(from provider.Protocol) http.HandlerFunc {
 		}
 		// kept from here: a title, a compaction or another ask magpie
 		// answers above isn't the agent's request
+		r = withGroupSpelling(r, spelling, model)
 		s.serveAgent(w, withAsSent(r, asSent), from, body)
 	}
 }
@@ -3773,6 +3770,7 @@ func (s *Server) gemini(w http.ResponseWriter, r *http.Request) {
 		writeError(w, provider.Gemini, 404, "unknown method "+method)
 		return
 	}
+	r = withGroupSpelling(r, call[:i], model)
 	s.serveAgent(w, r, provider.Gemini, withFields(body, map[string]any{"model": model, "stream": stream}))
 }
 
@@ -3864,7 +3862,8 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 	var maskedHits maskHits
 	maskDone, sentWhole := false, false
 	unmask := func() {}
-	askedFor := modelOf(body) // as it reaches serve, which an error in its stream names (keptAlive)
+	askedFor := modelOf(body)
+	replyModel := groupReplyName(r, askedFor)
 	// the reply's model the one asked for when it went out under another
 	// name, or the member that answered, when asked for (#822). Both
 	// writers hold a whole body until the handler is done, the namer
@@ -3872,7 +3871,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 	// writes what it holds. The other way round it wrote nothing, and the
 	// values came back after it, into a buffer no one wrote: a 200 with
 	// an empty body whenever a value was masked (#4129)
-	w, r, named := withMemberNames(w, r, from, askedFor)
+	w, r, named := withMemberNames(w, r, from, replyModel)
 	defer func() {
 		unmask()
 		named()
@@ -3884,7 +3883,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 	// WorkBuddy names a model by the name its list shows it under, given
 	// as its id with the provider left out of the names (buddyIDs in
 	// internal/agent): the model of that name, before any other a bare
-	// id would find. The reply keeps the name asked for (askedFor)
+	// id would find. The reply keeps the name asked for (replyModel)
 	byName := askedFor
 	if id, ok := namedFor(r, askedFor); ok {
 		body = rewriteModel(body, id)
@@ -5426,7 +5425,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 		unlisted, unlistedW = nil, nil
 	}
 	// what the tries' held streams sent the agent ahead of a reply (#751)
-	kept := &keptAlive{proto: from, model: askedFor, told: start, whole: wantsWhole(r.Context()), clientEnd: clientEnd(r.Header, start)}
+	kept := &keptAlive{proto: from, model: replyModel, told: start, whole: wantsWhole(r.Context()), clientEnd: clientEnd(r.Header, start)}
 	if k := handedOnOf(r); k != nil && !kept.whole {
 		// Codex's own sign-in waited for first, with Codex kept alive
 		kept = k
@@ -15360,25 +15359,25 @@ func unflat(id string) string {
 	return id
 }
 
-// requestModel checks the envelope without restricting vendor-specific fields.
-// Only a model with surrounding whitespace needs its body rewritten.
-func requestModel(body []byte) ([]byte, string, error) {
+// requestModel returns the validated body and routing id, along with the
+// caller's spelling for the reply. Read both names in the same decode.
+func requestModel(body []byte) (validated []byte, model, spelling string, err error) {
 	var q struct {
 		Model string `json:"model"`
 	}
 	if err := decodeRequest(body, &q); err != nil {
-		return nil, "", err
+		return nil, "", "", err
 	}
-	model, err := validateModel(q.Model)
+	model, err = validateModel(q.Model)
 	if err != nil {
-		return nil, "", err
+		return nil, "", "", err
 	}
 	if model != q.Model {
 		// only the model changes: a map written again sorted the agent's
 		// fields, escaped its <, > and &, and copied the body twice over
 		body = rewriteModel(body, model)
 	}
-	return body, model, nil
+	return body, model, q.Model, nil
 }
 
 func modelOf(body []byte) string {

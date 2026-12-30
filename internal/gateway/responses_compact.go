@@ -50,13 +50,13 @@ func (s *Server) responsesCompact(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	body, _, err := requestModel(body)
+	body, model, spelling, err := requestModel(body)
 	if err != nil {
 		writeError(w, provider.Responses, 400, err.Error())
 		return
 	}
 	r = r.WithContext(context.WithValue(r.Context(), unaryCompactKey{}, true))
-	s.serveAgent(w, r, provider.Responses, body)
+	s.serveAgent(w, withGroupSpelling(r, spelling, model), provider.Responses, body)
 }
 
 // unaryCompact is whether r is a /responses/compact request.
