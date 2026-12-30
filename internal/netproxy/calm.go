@@ -34,11 +34,14 @@ var PingAgain = 5 * time.Minute
 // Here the first ping of a silence still goes out PingAfter into it, so a
 // connection whose path died before or as a request went out is found as
 // soon as before (#2843, #4936), and dropped when no answer comes within
-// PingWait. A silence starts at the vendor's last HEADERS or DATA, or at a
-// request handed to the connection. A ping answered shows the path alive,
-// and the next waits PingAgain: a 4-minute wait for a first byte has one
-// ping, not twenty-four. A path that dies later in a long wait is found at
-// the next ping, or by the request's own wait for its answer.
+// PingWait. A silence starts at the vendor's last HEADERS or DATA, or at
+// the first request since a read. More requests are no sign of life. While
+// the ping is out, new requests take another connection. A ping answer
+// alone keeps a turn alive but doesn't break a silence waiting for its
+// first byte: new turns go elsewhere until HEADERS or DATA come. The
+// next ping waits PingAgain: one ping in a 4-minute wait, not twenty-four.
+// A path that dies later in a long wait is found at the next ping, or by
+// the request's own wait for its answer.
 //
 // t's settings are read now: CalmHTTP2 is called once t is set up, and a
 // clone of t is calmed again with its own connections (Dispatch).
@@ -161,23 +164,15 @@ func (p *calmPool) add(authority string, c *tls.Conn) error {
 func (p *calmPool) GetClientConn(req *http.Request, addr string) (*http2.ClientConn, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	kept := p.conns[addr][:0]
-	var got *calmConn
+	// Don't ask ClientConn.State here or in watch: it waits for the
+	// writer, which may itself be stuck on the dead path. x/net calls
+	// MarkDead to remove connections it closes.
 	for _, c := range p.conns[addr] {
-		if c.cc.State().Closed {
-			continue
-		}
-		kept = append(kept, c)
-		if got == nil && c.cc.ReserveNewRequest() {
-			got = c
+		if c.w.reserve() {
+			return c.cc, nil
 		}
 	}
-	p.conns[addr] = kept
-	if got == nil {
-		return nil, http2.ErrNoCachedConn
-	}
-	got.w.asked()
-	return got.cc, nil
+	return nil, http2.ErrNoCachedConn
 }
 
 func (p *calmPool) MarkDead(cc *http2.ClientConn) {
@@ -255,31 +250,39 @@ func watch(cc *http2.ClientConn, w *watchedConn, after, wait, again time.Duratio
 	defer tick.Stop()
 	var pinged time.Time
 	for range tick.C {
-		if cc.State().Closed || w.isLost() {
+		w.mu.Lock()
+		if w.closed {
+			w.mu.Unlock()
 			return
 		}
-		read, fresh := w.times()
 		now := time.Now()
-		var due time.Time
+		fresh := later(w.spoke, w.ask)
+		due := pinged.Add(again)
 		if pinged.Before(fresh) {
-			// the first ping of a silence
-			due = later(read, fresh).Add(after)
-		} else {
-			due = pinged.Add(again)
+			due = later(w.read, fresh).Add(after)
 		}
 		if now.Before(due) {
+			w.mu.Unlock()
 			continue
 		}
 		pinged = now
+		w.probing = true
+		w.mu.Unlock()
+
 		ctx, cancel := context.WithTimeout(context.Background(), wait)
 		err := cc.Ping(ctx)
 		cancel()
 		if err != nil {
-			if !cc.State().Closed {
-				w.lose()
-			}
+			w.lose()
 			return
 		}
+		w.mu.Lock()
+		w.probing = false
+		// A new request here would start another short check. On a
+		// vendor still thinking, repeated checks earn too_many_pings.
+		// An idle connection, on the other hand, can be reused at once.
+		w.quiet = w.ask.After(w.spoke)
+		w.mu.Unlock()
 	}
 }
 
@@ -294,13 +297,16 @@ func later(a, b time.Time) time.Time {
 // when a frame came, and when the vendor last sent HEADERS or DATA.
 type watchedConn struct {
 	*tls.Conn
-	mu    sync.Mutex
-	cc    *http2.ClientConn // what speaks on it (Retire)
-	read  time.Time         // the last bytes read
-	spoke time.Time         // the last HEADERS, CONTINUATION or DATA frame read
-	ask   time.Time         // the last request handed the connection
-	scan  frameScan
-	lost  bool
+	mu      sync.Mutex
+	cc      *http2.ClientConn // what speaks on it (Retire)
+	read    time.Time         // the last bytes read
+	spoke   time.Time         // the last HEADERS, CONTINUATION or DATA frame read
+	ask     time.Time         // the first request since a read
+	scan    frameScan
+	probing bool
+	quiet   bool // ping answered, but no reply frame since a request
+	closed  bool
+	lost    bool
 }
 
 func (w *watchedConn) Read(b []byte) (int, error) {
@@ -312,6 +318,7 @@ func (w *watchedConn) Read(b []byte) (int, error) {
 		w.read = now
 		if w.scan.spoke(b[:n]) {
 			w.spoke = now
+			w.quiet = false
 		}
 	}
 	if err != nil && w.lost {
@@ -320,31 +327,37 @@ func (w *watchedConn) Read(b []byte) (int, error) {
 	return n, err
 }
 
-func (w *watchedConn) asked() {
-	w.mu.Lock()
-	w.ask = time.Now()
-	w.mu.Unlock()
-}
-
-// times is when bytes last came, and when the silence began: the
-// vendor's last HEADERS or DATA, or the last request, whichever is later.
-func (w *watchedConn) times() (read, fresh time.Time) {
+// reserve and the start of a ping exclude one another. Restart the short
+// check after a read (including a ping answer), but only once: a steady
+// stream of retries on a silent connection used to put it off forever.
+func (w *watchedConn) reserve() bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	return w.read, later(w.spoke, w.ask)
+	if w.closed || w.probing || w.quiet || !w.cc.ReserveNewRequest() {
+		return false
+	}
+	if !w.ask.After(w.read) {
+		w.ask = time.Now()
+	}
+	return true
+}
+
+func (w *watchedConn) Close() error {
+	w.mu.Lock()
+	w.closed = true
+	w.mu.Unlock()
+	return w.Conn.Close()
 }
 
 func (w *watchedConn) lose() {
 	w.mu.Lock()
-	w.lost = true
+	if w.closed {
+		w.mu.Unlock()
+		return
+	}
+	w.closed, w.lost = true, true
 	w.mu.Unlock()
 	w.Conn.NetConn().Close()
-}
-
-func (w *watchedConn) isLost() bool {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	return w.lost
 }
 
 // frameScan follows HTTP/2 frames through the bytes read, by their
